@@ -9,8 +9,10 @@ httpx
 mysql-connector-python
 supabase
 
-# LLM
+# LLM & Document Loading
 langchain-core
+langchain-community
+langchain-text-splitters
 langchain-groq
 groq
 
