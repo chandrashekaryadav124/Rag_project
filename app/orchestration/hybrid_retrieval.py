@@ -39,26 +39,40 @@ def retrieve_hybrid_context(
 
     # Run SQL and document retrieval concurrently when both are needed.
     if task:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            sql_future = executor.submit(
-                retrieve_role_data,
-                principal=principal,
-                task=task,
-                order_id=order_id,
-                limit=limit,
-            )
-            doc_future = executor.submit(
-                retriever,
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                sql_future = executor.submit(
+                    retrieve_role_data,
+                    principal=principal,
+                    task=task,
+                    order_id=order_id,
+                    limit=limit,
+                )
+                doc_future = executor.submit(
+                    retriever,
+                    question=cleaned_question,
+                    principal=principal,
+                )
+                structured_data = sql_future.result()
+                knowledge_documents = doc_future.result()
+        except (ValueError, PermissionError, RuntimeError):
+            raise
+        except Exception as exc:
+            raise RuntimeError(
+                "Hybrid retrieval service is temporarily unavailable."
+            ) from exc
+    else:
+        try:
+            knowledge_documents = retriever(
                 question=cleaned_question,
                 principal=principal,
             )
-            structured_data = sql_future.result()
-            knowledge_documents = doc_future.result()
-    else:
-        knowledge_documents = retriever(
-            question=cleaned_question,
-            principal=principal,
-        )
+        except (ValueError, PermissionError, RuntimeError):
+            raise
+        except Exception as exc:
+            raise RuntimeError(
+                "Document retrieval service is temporarily unavailable."
+            ) from exc
 
     # Return both retrieval sources separately
     return {

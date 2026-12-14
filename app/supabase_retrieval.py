@@ -34,14 +34,21 @@ def retrieve_supabase_documents(
 
     supabase = get_supabase_client()
 
-    result = supabase.rpc(
-        "match_knowledge_documents",
-        {
-            "query_embedding": query_embedding,
-            "match_count": top_k,
-            "filter_role": role
-        }
-    ).execute()
+    try:
+        result = supabase.rpc(
+            "match_knowledge_documents",
+            {
+                "query_embedding": query_embedding,
+                "match_count": top_k,
+                "filter_role": role
+            }
+        ).execute()
+    except (ValueError, PermissionError, RuntimeError):
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            "Knowledge base vector retrieval service is temporarily unavailable."
+        ) from exc
 
     return result.data or []
 

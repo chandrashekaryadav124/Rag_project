@@ -13,6 +13,15 @@ from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 
 from app.core.prompts import build_public_customer_prompt_value
+from app.core.rag_config import get_rag_settings
+from app.core.rag_grounding import (
+    DOMAIN_REJECTED_MESSAGE,
+    ResponseDecision,
+    evaluate_rag_grounding,
+    format_document_context,
+    is_explicit_out_of_domain,
+    log_rag_diagnostics,
+)
 from app.supabase_retrieval import retrieve_supabase_documents
 
 
@@ -60,64 +69,27 @@ def create_llm():
 # STEP 2: PREPARE CONTEXT
 # ==========================================
 
-def prepare_context(documents):
-
-    context_parts = []
-    sources = []
-
-    for index, document in enumerate(
+def prepare_context(documents, max_chars: int | None = None):
+    settings = get_rag_settings()
+    budget = max_chars if max_chars is not None else settings.max_context_chars
+    return format_document_context(
         documents,
-        start=1
-    ):
-
-        if isinstance(document, dict):
-            metadata = document.get("metadata") or {}
-            source_name = (
-                document.get("source")
-                or metadata.get("source_file")
-                or "Customer Knowledge Base"
-            )
-            page_number = document.get("page", metadata.get("page"))
-            content = document.get("content", "")
-        else:
-            metadata = getattr(document, "metadata", {}) or {}
-            source_name = metadata.get(
-                "source_file",
-                metadata.get("source", "Customer Knowledge Base")
-            )
-            page_number = metadata.get("page")
-            content = getattr(document, "page_content", "")
-
-        context_parts.append(
-            f"""
-SOURCE {index}
-
-File: {source_name}
-
-Page: {page_number}
-
-Content:
-{content}
-"""
-        )
-
-        sources.append({
-            "source": source_name,
-            "page": page_number
-        })
-
-    return "\n".join(context_parts), sources
+        max_chars=budget,
+        include_type=False,
+        default_source_name="Customer Knowledge Base",
+    )
 
 
 # ==========================================
 # STEP 3: BUILD CUSTOMER PROMPT
 # ==========================================
 
-def build_prompt(question, context):
+def build_prompt(question, context, grounding_instruction: str = ""):
 
     return build_public_customer_prompt_value(
         question=question,
         context=context,
+        grounding_instruction=grounding_instruction,
     )
 
 
@@ -170,8 +142,37 @@ def generate_answer(question: str):
             "Question cannot be empty."
         )
 
+    settings = get_rag_settings()
+
     # --------------------------------------
-    # Retrieve customer knowledge
+    # Domain validation for explicit OOD
+    # --------------------------------------
+
+    if settings.domain_validation_enabled and is_explicit_out_of_domain(question):
+        log_rag_diagnostics(
+            role="customer_public",
+            source_types=["none"],
+            retrieved_doc_count=0,
+            accepted_doc_count=0,
+            relevance_scores=[],
+            decision=ResponseDecision.DOMAIN_REJECTED,
+            grounded=False,
+            retrieval_time=0.0,
+            generation_time=0.0,
+        )
+        return {
+            "answer": DOMAIN_REJECTED_MESSAGE,
+            "sources": [],
+            "found_context": False,
+            "decision": ResponseDecision.DOMAIN_REJECTED.value,
+            "grounded": False,
+            "missing_topics": [],
+            "retrieval_time": 0.0,
+            "generation_time": 0,
+        }
+
+    # --------------------------------------
+    # Retrieve customer knowledge (PUBLIC CUSTOMER ONLY)
     # --------------------------------------
 
     retrieval_start = time.perf_counter()
@@ -179,7 +180,7 @@ def generate_answer(question: str):
     documents = retrieve_supabase_documents(
         question=question,
         role="CUSTOMER",
-        top_k=3
+        top_k=settings.retrieval_top_k,
     )
 
     retrieval_time = round(
@@ -187,34 +188,52 @@ def generate_answer(question: str):
         2
     )
 
-    print(
-        f"Customer retrieval completed in "
-        f"{retrieval_time} seconds"
+    # --------------------------------------
+    # Evaluate domain & retrieval grounding
+    # --------------------------------------
+
+    evaluation = evaluate_rag_grounding(
+        question=question,
+        domain_text=question,
+        raw_documents=documents,
+        structured_data=None,
+        settings=settings,
     )
 
-    # --------------------------------------
-    # Handle missing knowledge
-    # --------------------------------------
-
-    if not documents:
-
+    if evaluation.decision in (
+        ResponseDecision.DOMAIN_REJECTED,
+        ResponseDecision.NO_RELEVANT_CONTEXT,
+    ) and (evaluation.decision == ResponseDecision.DOMAIN_REJECTED or settings.strict_rag_mode):
+        log_rag_diagnostics(
+            role="customer_public",
+            source_types=["none"],
+            retrieved_doc_count=evaluation.raw_doc_count,
+            accepted_doc_count=0,
+            relevance_scores=evaluation.relevance_scores,
+            decision=evaluation.decision,
+            grounded=False,
+            retrieval_time=retrieval_time,
+            generation_time=0.0,
+        )
         return {
-            "answer": (
-                "I could not find relevant information in "
-                "the Customer Knowledge Base. Please contact "
-                "customer support for further assistance."
-            ),
+            "answer": evaluation.fallback_answer,
             "sources": [],
             "found_context": False,
+            "decision": evaluation.decision.value,
+            "grounded": False,
+            "missing_topics": [],
             "retrieval_time": retrieval_time,
-            "generation_time": 0
+            "generation_time": 0,
         }
 
     # --------------------------------------
-    # Prepare context
+    # Prepare context & sources
     # --------------------------------------
 
-    context, sources = prepare_context(documents)
+    context, sources = prepare_context(
+        evaluation.relevant_documents,
+        max_chars=settings.max_context_chars,
+    )
 
     # --------------------------------------
     # Build prompt
@@ -222,7 +241,8 @@ def generate_answer(question: str):
 
     prompt = build_prompt(
         question,
-        context
+        context,
+        grounding_instruction=evaluation.grounding_instruction,
     )
 
     # --------------------------------------
@@ -235,8 +255,6 @@ def generate_answer(question: str):
     # Generate response
     # --------------------------------------
 
-    print("Sending request to Groq...")
-
     generation_start = time.perf_counter()
 
     response = model.invoke(prompt)
@@ -246,16 +264,23 @@ def generate_answer(question: str):
         2
     )
 
-    print(
-        f"Groq generation completed in "
-        f"{generation_time} seconds"
-    )
-
     # --------------------------------------
     # Extract answer
     # --------------------------------------
 
     answer = extract_answer(response)
+
+    log_rag_diagnostics(
+        role="customer_public",
+        source_types=["document"] if sources else ["none"],
+        retrieved_doc_count=evaluation.raw_doc_count,
+        accepted_doc_count=evaluation.accepted_doc_count,
+        relevance_scores=evaluation.relevance_scores,
+        decision=evaluation.decision,
+        grounded=evaluation.grounded,
+        retrieval_time=retrieval_time,
+        generation_time=generation_time,
+    )
 
     # --------------------------------------
     # Return final result
@@ -265,6 +290,9 @@ def generate_answer(question: str):
         "answer": answer,
         "sources": sources,
         "found_context": True,
+        "decision": evaluation.decision.value,
+        "grounded": evaluation.grounded,
+        "missing_topics": evaluation.missing_topics,
         "retrieval_time": retrieval_time,
         "generation_time": generation_time
     }

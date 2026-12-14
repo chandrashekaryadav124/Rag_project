@@ -224,6 +224,9 @@ def customer_chat(request: ChatRequest):
             "answer": result["answer"],
             "sources": result["sources"],
             "found_context": result["found_context"],
+            "decision": result.get("decision"),
+            "grounded": result.get("grounded"),
+            "missing_topics": result.get("missing_topics", []),
             "response_time": response_time,
             "role": "customer"
             
@@ -236,12 +239,31 @@ def customer_chat(request: ChatRequest):
             detail=str(error)
         )
 
+    except RuntimeError as error:
+
+        raise HTTPException(
+            status_code=503,
+            detail=str(error)
+        ) from error
+
+    except TimeoutError as error:
+
+        raise HTTPException(
+            status_code=504,
+            detail="The AI service timed out. Please try again."
+        ) from error
+
     except Exception as error:
 
         error_message=str(error)
         print("Customer RAG Error:", error_message)
 
-        if "504" in error_message or "DEADLINE_EXCEEDED" in error_message:
+        if (
+            "504" in error_message
+            or "DEADLINE_EXCEEDED" in error_message
+            or "timeout" in error_message.lower()
+            or "timed out" in error_message.lower()
+        ):
 
             raise HTTPException(
                 status_code=504,
@@ -297,6 +319,9 @@ def _run_hybrid_chat(
             "session_id": result["session_id"],
             "sources": result["sources"],
             "found_context": result["found_context"],
+            "decision": result.get("decision"),
+            "grounded": result.get("grounded"),
+            "missing_topics": result.get("missing_topics", []),
             "retrieval_time": result["retrieval_time"],
             "generation_time": result["generation_time"],
             "response_time": response_time,
@@ -320,8 +345,25 @@ def _run_hybrid_chat(
             detail=str(error)
         ) from error
 
+    except TimeoutError as error:
+        raise HTTPException(
+            status_code=504,
+            detail="The AI service timed out. Please try again."
+        ) from error
+
     except Exception as error:
-        print(f"{error_label} Error:", str(error))
+        error_text = str(error)
+        print(f"{error_label} Error:", error_text)
+        if (
+            "504" in error_text
+            or "DEADLINE_EXCEEDED" in error_text
+            or "timeout" in error_text.lower()
+            or "timed out" in error_text.lower()
+        ):
+            raise HTTPException(
+                status_code=504,
+                detail="The AI service timed out. Please try again."
+            ) from error
         raise HTTPException(
             status_code=500,
             detail=failure_detail
@@ -1613,6 +1655,10 @@ function addMessage(text, type, sources = [], timing = null) {
             let label = prefix + (source.source || "Customer Knowledge Base");
             if (source.page !== null && source.page !== undefined)
                 label += " · Page " + (Number(source.page) + 1);
+            if (source.similarity !== null && source.similarity !== undefined)
+                label += " · Score " + Number(source.similarity).toFixed(2);
+            if (source.document_id)
+                label += " · ID " + String(source.document_id).slice(0, 8);
             item.textContent = "• " + label;
             sourceBox.appendChild(item);
         });
