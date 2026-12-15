@@ -233,5 +233,70 @@ All 10 queries were executed live against Supabase `pgvector` + Groq (`openai/gp
 
 ```powershell
 .\my_rag_env\Scripts\python.exe -m pytest -v
-# 140 passed, 3 warnings (all API, RBAC, analytics, ingestion, and grounding tests passing)
+# Includes all RAG Engineer + Data Quality tests (see V0.4 Data Engineer section below)
 ```
+
+---
+
+## V0.4 Data Engineer Contribution
+
+This section documents the separate **V0.4 Data Engineer** deliverables implemented on branch `feature/v04-data-engineer` without modifying or duplicating the existing RAG Engineer orchestration system.
+
+### 1. What Was Built Since Week 3 (Data Engineering Scope)
+- **Reusable Data Quality Tooling (`scripts/data_quality/`)**:
+  - `validate_documents.py`: Audits local source PDFs for empty documents/pages, PDF header/footer boilerplate artifacts (`61` repeated banner/footer lines across `34` of `38` pages), broken hyphenated line breaks, encoding noise, whitespace normalization, and missing PDF `/CreationDate` metadata.
+  - `detect_duplicates.py`: Runs SHA-256 binary PDF deduplication (`6` PDFs, `0` duplicates), cleaned chunk deduplication (`119` cleaned chunks, `0` duplicates), and live Supabase `knowledge_documents` chunk hash checks (`121` stored rows, `0` duplicates).
+  - `generate_metadata_manifest.py`: Produces [docs/v0.4-data-engineer/metadata_manifest.csv](docs/v0.4-data-engineer/metadata_manifest.csv) (`121` rows, `12` standardized columns) from live Supabase rows reconciled against local PDF dates without modifying production vectors.
+  - `validate_metadata.py`: Validates manifest integrity (`121/121` pass) and performs read-only Supabase metadata quality inspection (`0` missing `source`, `0` missing `created_at`, `0` invalid `role_scope`, while surfacing `121` DB rows lacking `category` / explicit `ingested_at` and `104` legacy Windows-path / Chroma keys).
+  - `evaluate_retrieval.py`: Executes real 10-question top-3 retrieval evaluations directly against Supabase `pgvector` across all 5 roles and computes honest `Hit@1` and `Hit@3` metrics.
+- **Non-Destructive Additive Migration Proposal**: Added [docs/v0.4-data-engineer/migration_add_metadata_columns.sql](docs/v0.4-data-engineer/migration_add_metadata_columns.sql) to add `category`, `content_hash`, `ingested_at`, `document_date`, `embedding_model`, and `processing_status` cleanly without dropping existing production data.
+
+### 2. Actual Data Sources, Categories & Supabase Storage
+- **Source Files in `data/`**: `6` role PDFs (`38` total pages) + `1` non-ingested safety guide (`data/customers_KB/README_Customer_RAG_Ingestion_and_Safety.txt`, excluded from vector storage).
+- **Supabase `public.knowledge_documents` Schema**: `id`, `role_scope`, `title`, `content`, `source`, `chunk_index`, `metadata` (`jsonb`), `embedding` (`vector(384)`), `created_at` (`timestamptz`), queried via RPC `match_knowledge_documents(query_embedding, match_count, filter_role)`.
+- **Manifest Metadata Schema (`12` columns)**: `document_id`, `source_filename`, `source`, `category`, `role_scope`, `ingested_at`, `document_date`, `page_number`, `chunk_id`, `content_hash`, `embedding_model`, `embedding_dimensions`.
+- **Category & Chunk Statistics**: `CUSTOMER` (`customer_catalog_and_data_reference`: `91`, `customer_policies_and_faq`: `13`), `SELLER` (`seller_policies_and_catalog`: `5`), `SUPPORT` (`support_sop_and_escalations`: `4`), `OPERATIONS` (`operations_inventory_and_logistics_sla`: `4`), `ADMIN` (`admin_governance_rbac_and_analytics`: `4`) = **`121` stored chunks** (`119` chunks after `clean_page_text()` header stripping + deduplication).
+
+### 3. Retrieval Evaluation Summary (`Hit@1` & `Hit@3`)
+Evaluated across 10 real queries covering `CUSTOMER`, `SELLER`, `SUPPORT`, `OPERATIONS`, and `ADMIN` against live Supabase `pgvector`:
+- **Evaluable Queries (Expected Doc Exists)**: **9 / 10** (`Q1–Q7, Q9, Q10`)
+- **Corpus Coverage Gap**: **1 / 10** (`Q8`: `"How do I manage product images?"` — no image management document exists in `data/`; top similarity `0.2046`, properly reported as a gap)
+- **`Hit@1` (Evaluable / All 10)**: **100.0% (9/9)** / **90.0% (9/10)**
+- **`Hit@3` (Evaluable / All 10)**: **100.0% (9/9)** / **90.0% (9/10)**
+
+### 4. Reproduction Commands (Data Quality & Evaluation)
+
+```powershell
+# 1. Validate PDFs and audit extraction/banner artifacts
+.\my_rag_env\Scripts\python.exe -m scripts.data_quality.validate_documents
+
+# 2. Check binary/document/chunk duplicates (local PDFs + live Supabase)
+.\my_rag_env\Scripts\python.exe -m scripts.data_quality.detect_duplicates
+
+# 3. Generate metadata manifest CSV
+.\my_rag_env\Scripts\python.exe -m scripts.data_quality.generate_metadata_manifest
+
+# 4. Validate manifest & audit Supabase metadata schema
+.\my_rag_env\Scripts\python.exe -m scripts.data_quality.validate_metadata
+
+# 5. Run live 10-question Supabase pgvector retrieval evaluation
+.\my_rag_env\Scripts\python.exe -m scripts.data_quality.evaluate_retrieval --top-k 3
+
+# 6. Run full test suite (includes tests/test_data_quality.py)
+.\my_rag_env\Scripts\python.exe -m pytest -v
+```
+
+### 5. Data Engineer Evidence Files (`docs/v0.4-data-engineer/`)
+- [Data Inventory & Supabase Verification Report](docs/v0.4-data-engineer/data_inventory_report.md)
+- [Document Collection & Cleaning Report](docs/v0.4-data-engineer/cleaning_report.md)
+- [Data Quality & Manifest Validation Report](docs/v0.4-data-engineer/data_quality_report.md)
+- [10-Question Retrieval Evaluation & Hit@1/Hit@3 Report](docs/v0.4-data-engineer/retrieval_evaluation.md)
+- [Metadata Manifest CSV (121 Chunks)](docs/v0.4-data-engineer/metadata_manifest.csv)
+- [Safe Additive Metadata Migration SQL](docs/v0.4-data-engineer/migration_add_metadata_columns.sql)
+- [What I Personally Built and Changed Since Week 3](docs/v0.4-data-engineer/personal_contribution.md)
+
+### 6. Known Limitations
+- Live Supabase production rows (`121`) were audited read-only and not altered (`metadata.category` remains unpopulated in DB until `migration_add_metadata_columns.sql` and a planned `--replace` ingestion run are approved).
+- `SELLER`, `SUPPORT`, `OPERATIONS`, and `ADMIN` roles currently contain 1 PDF document each (`4–5` chunks), limiting multi-document ranking diversity outside `CUSTOMER`.
+- Corpus lacks documentation on seller product image management (`Q8`, `0.2046` max similarity).
+
