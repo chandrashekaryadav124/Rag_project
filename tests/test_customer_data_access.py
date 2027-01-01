@@ -192,3 +192,80 @@ def test_customer_connection_is_closed(monkeypatch):
     get_own_customer_orders(make_customer())
 
     assert connection.closed is True
+
+
+def test_customer_order_retrieval_syncs_stale_processing_with_seller_and_shipment_status(monkeypatch):
+    mocked_rows = [
+        {
+            "order_id": "ORD-STALE-1",
+            "order_status": "Processing",
+            "delivery_status": "IN_TRANSIT",
+            "seller_statuses": "IN_TRANSIT,DELIVERED",
+        },
+        {
+            "order_id": "ORD-PARTIAL-2",
+            "order_status": "Processing",
+            "delivery_status": "DELIVERED",
+            "seller_statuses": "DELIVERED,PROCESSING",
+        },
+        {
+            "order_id": "ORD-ALL-DELIVERED-3",
+            "order_status": "Processing",
+            "delivery_status": "DELIVERED",
+            "seller_statuses": "DELIVERED,CANCELLED",
+        },
+        {
+            "order_id": "ORD-ALL-CANCELLED-4",
+            "order_status": "Processing",
+            "delivery_status": None,
+            "seller_statuses": "CANCELLED,CANCELLED",
+        },
+        {
+            "order_id": "ORD-SINGLE-STALE-5",
+            "order_status": "Processing",
+            "delivery_status": "DELIVERED",
+            "seller_statuses": "PLACED",
+        },
+        {
+            "order_id": "ORD-SINGLE-CANCELLED-6",
+            "order_status": "Processing",
+            "delivery_status": "IN_TRANSIT",
+            "seller_statuses": "CANCELLED",
+        },
+        {
+            "order_id": "ORD-MULTI-INCOMPLETE-7",
+            "order_status": "Processing",
+            "delivery_status": "DELIVERED",
+            "seller_statuses": "DELIVERED,PLACED",
+        },
+        {
+            "order_id": "ORD-LEGACY-UNLINKED-8",
+            "order_status": "Processing",
+            "delivery_status": "OUT_FOR_DELIVERY",
+            "seller_statuses": None,
+        },
+    ]
+
+    connection = FakeConnection(mocked_rows)
+    monkeypatch.setattr(
+        "app.authorized_customer_sql.get_db_connection",
+        lambda: connection
+    )
+
+    result = get_own_customer_orders(make_customer("CUSTOMER-SYNC-1"))
+    assert [r["order_status"] for r in result] == [
+        "In Transit",
+        "Processing",
+        "Delivered",
+        "Cancelled",
+        "Delivered",
+        "Cancelled",
+        "Processing",
+        "Out for Delivery",
+    ]
+    assert "delivery_status" not in result[3]
+    assert connection.fake_cursor.executed_params == (
+        "CUSTOMER-SYNC-1",
+        "CUSTOMER-SYNC-1",
+        10,
+    )
