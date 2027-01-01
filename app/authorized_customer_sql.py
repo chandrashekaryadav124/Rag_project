@@ -3,6 +3,90 @@ from app.core.analytics_helpers import attach_yoy_deltas, to_number
 from app.core.security import UserPrincipal, UserRole
 from app.database import get_db_connection
 
+_CUSTOMER_WORKFLOW_RANK = {
+    "PLACED": 0,
+    "ACCEPTED": 1,
+    "PROCESSING": 2,
+    "PACKED": 3,
+    "READY_FOR_PICKUP": 4,
+    "HANDED_OVER": 5,
+    "IN_TRANSIT": 6,
+    "OUT_FOR_DELIVERY": 7,
+    "DELIVERED": 8,
+}
+
+_CUSTOMER_STATUS_ALIASES = {
+    "PENDING": "PLACED",
+    "ORDER PLACED": "PLACED",
+    "CONFIRMED": "ACCEPTED",
+    "SHIPPED": "HANDED_OVER",
+    "DELAYED": "IN_TRANSIT",
+}
+
+_CUSTOMER_WORKFLOW_LABELS = {
+    "PLACED": "Processing",
+    "ACCEPTED": "Accepted",
+    "PROCESSING": "Processing",
+    "PACKED": "Packed",
+    "READY_FOR_PICKUP": "Ready for Pickup",
+    "HANDED_OVER": "Handed Over",
+    "IN_TRANSIT": "In Transit",
+    "OUT_FOR_DELIVERY": "Out for Delivery",
+    "DELIVERED": "Delivered",
+    "CANCELLED": "Cancelled",
+}
+
+
+def _normalize_fulfillment_state(raw_status: str | None) -> str:
+    if not raw_status or not str(raw_status).strip():
+        return "PLACED"
+    upper = str(raw_status).strip().upper().replace("-", "_")
+    if upper != "ORDER PLACED":
+        upper = "_".join(upper.split())
+    return _CUSTOMER_STATUS_ALIASES.get(upper, upper)
+
+
+def _resolve_effective_order_status(
+    current_order_status: str | None,
+    seller_statuses: list[str],
+    delivery_status: str | None,
+) -> str | None:
+    candidates = [_normalize_fulfillment_state(s) for s in seller_statuses if s and s.strip()]
+    dlv = (
+        _normalize_fulfillment_state(delivery_status)
+        if delivery_status and str(delivery_status).strip()
+        else None
+    )
+
+    if not candidates:
+        if dlv and dlv != "PLACED":
+            candidates = [dlv]
+    elif len(candidates) == 1 and candidates[0] != "CANCELLED" and dlv and dlv != "PLACED":
+        if _CUSTOMER_WORKFLOW_RANK.get(dlv, -1) > _CUSTOMER_WORKFLOW_RANK.get(candidates[0], -1):
+            candidates[0] = dlv
+
+    if not candidates:
+        return current_order_status
+
+    active = [st for st in candidates if st != "CANCELLED"]
+    if not active:
+        return "Cancelled"
+    if all(st == "DELIVERED" for st in active):
+        return "Delivered"
+
+    ranked = [st for st in active if st in _CUSTOMER_WORKFLOW_RANK]
+    if ranked:
+        bottleneck = min(ranked, key=lambda st: _CUSTOMER_WORKFLOW_RANK[st])
+        derived = _CUSTOMER_WORKFLOW_LABELS.get(bottleneck)
+        if derived:
+            if current_order_status and str(current_order_status).strip().lower() == "processing":
+                return derived
+            if _CUSTOMER_WORKFLOW_RANK.get(bottleneck, 0) > _CUSTOMER_WORKFLOW_RANK.get(
+                _normalize_fulfillment_state(current_order_status), 0
+            ):
+                return derived
+    return current_order_status
+
 
 def get_own_customer_orders(
     principal: UserPrincipal,
@@ -43,14 +127,26 @@ def get_own_customer_orders(
     try:
         cursor = connection.cursor(dictionary=True)
 
-        # Retrieve orders through either authorized relationship.
+        # Retrieve orders through either authorized relationship along with latest shipment/seller progress.
         query = """
             SELECT
                 o.order_id,
                 o.order_date,
                 o.order_status,
                 o.shipping_method,
-                o.final_amount
+                o.final_amount,
+                (
+                    SELECT s.delivery_status
+                    FROM shipments AS s
+                    WHERE s.order_id = o.order_id
+                    ORDER BY s.updated_at DESC, s.shipment_id DESC
+                    LIMIT 1
+                ) AS delivery_status,
+                (
+                    SELECT GROUP_CONCAT(so.status)
+                    FROM seller_orders AS so
+                    WHERE so.order_id = o.order_id
+                ) AS seller_statuses
             FROM orders AS o
             WHERE
                 o.customer_id = %s
@@ -73,7 +169,25 @@ def get_own_customer_orders(
             )
         )
 
-        orders = cursor.fetchall()
+        orders = cursor.fetchall() or []
+        for row in orders:
+            has_enrichment = ("seller_statuses" in row) or ("delivery_status" in row)
+            if not has_enrichment:
+                continue
+            raw_seller_csv = row.pop("seller_statuses", None)
+            seller_statuses = (
+                [s.strip() for s in str(raw_seller_csv).split(",") if s.strip()]
+                if raw_seller_csv
+                else []
+            )
+            dlv_status = row.get("delivery_status")
+            if dlv_status is None:
+                row.pop("delivery_status", None)
+            row["order_status"] = _resolve_effective_order_status(
+                row.get("order_status"),
+                seller_statuses,
+                dlv_status,
+            )
 
         print(
             f"[ORDER RETRIEVAL DEBUG] "
